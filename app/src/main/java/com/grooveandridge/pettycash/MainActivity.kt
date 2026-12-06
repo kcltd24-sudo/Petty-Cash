@@ -415,7 +415,7 @@ class MainActivity : Activity() {
             pendingCameraUri = null
             pendingReceiptUris.clear()
             dlg.dismiss(); refresh()
-        } } }
+        } }
         dlg.show()
     }
 }
