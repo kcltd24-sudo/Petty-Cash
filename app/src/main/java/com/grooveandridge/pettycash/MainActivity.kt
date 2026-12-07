@@ -1,6 +1,7 @@
 package com.grooveandridge.pettycash
 
 import android.app.Activity
+import android.accounts.Account
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.content.ContentValues
@@ -14,6 +15,16 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Scope
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -105,6 +116,10 @@ class MainActivity : Activity() {
     private val CREATE_XLSX = 7101
     private val PICK_RECEIPTS = 7102
     private val TAKE_RECEIPT_PHOTO = 7103
+    private val GOOGLE_SIGN_IN = 7104
+    private val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+    private var driveStatusView: TextView? = null
+    private var driveButton: Button? = null
     private var pendingReceiptUris = mutableListOf<Uri>()
     private var pendingCameraUri: Uri? = null
     private var receiptListView: LinearLayout? = null
@@ -127,6 +142,15 @@ class MainActivity : Activity() {
         val opening=Button(this).apply { text="Opening balance"; setOnClickListener { setOpeningBalanceDialog() } }
         actions.addView(add,LinearLayout.LayoutParams(0,dp(52),1.5f)); actions.addView(opening,LinearLayout.LayoutParams(0,dp(52),1f))
         root.addView(actions)
+        driveStatusView = text("Google Drive: Not connected", 12f, Color.GRAY)
+        driveStatusView!!.setPadding(dp(4), dp(8), dp(4), dp(2))
+        root.addView(driveStatusView)
+        driveButton = Button(this).apply {
+            text = "Connect Google Drive"
+            setOnClickListener { connectOrPrepareDrive() }
+        }
+        root.addView(driveButton)
+        updateDriveUi()
         root.addView(text("TRANSACTIONS",13f,Color.GRAY,true).apply { setPadding(0,dp(16),0,dp(8)) })
         val scroll=ScrollView(this)
         list=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -155,6 +179,105 @@ class MainActivity : Activity() {
         }
     }
 
+
+
+    private fun googleSignInOptions() = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+        .requestEmail()
+        .requestScopes(Scope(DRIVE_SCOPE))
+        .build()
+
+    private fun updateDriveUi() {
+        val account = GoogleSignIn.getLastSignedInAccount(this)
+        val connected = account != null && GoogleSignIn.hasPermissions(account, Scope(DRIVE_SCOPE))
+        driveStatusView?.text = if (connected) "Google Drive: Connected (${account?.email})" else "Google Drive: Not connected"
+        driveStatusView?.setTextColor(if (connected) Color.rgb(20, 125, 75) else Color.GRAY)
+        driveButton?.text = if (connected) "Create / Check Petty Cash folders" else "Connect Google Drive"
+    }
+
+    private fun connectOrPrepareDrive() {
+        val account = GoogleSignIn.getLastSignedInAccount(this)
+        if (account == null || !GoogleSignIn.hasPermissions(account, Scope(DRIVE_SCOPE))) {
+            val client = GoogleSignIn.getClient(this, googleSignInOptions())
+            startActivityForResult(client.signInIntent, GOOGLE_SIGN_IN)
+        } else {
+            createDriveFolders(account)
+        }
+    }
+
+    private fun createDriveFolders(account: GoogleSignInAccount) {
+        driveButton?.isEnabled = false
+        driveStatusView?.text = "Google Drive: Preparing folders..."
+        Thread {
+            try {
+                val email = account.email ?: throw IllegalStateException("The selected Google account has no email address.")
+                val token = GoogleAuthUtil.getToken(this, Account(email, "com.google"), "oauth2:$DRIVE_SCOPE")
+                val rootId = findOrCreateDriveFolder(token, "Petty Cash", null)
+                val year = SimpleDateFormat("yyyy", Locale.US).format(Date())
+                val month = SimpleDateFormat("MM-MMMM", Locale.US).format(Date())
+                val yearId = findOrCreateDriveFolder(token, year, rootId)
+                val monthId = findOrCreateDriveFolder(token, month, yearId)
+                getSharedPreferences("drive_settings", MODE_PRIVATE).edit()
+                    .putString("root_folder_id", rootId)
+                    .putString("year_folder_id", yearId)
+                    .putString("month_folder_id", monthId)
+                    .putString("account_email", email)
+                    .apply()
+                runOnUiThread {
+                    driveStatusView?.text = "Google Drive connected. Folder ready: Petty Cash / $year / $month"
+                    driveStatusView?.setTextColor(Color.rgb(20, 125, 75))
+                    driveButton?.text = "Refresh Drive folders"
+                    driveButton?.isEnabled = true
+                    Toast.makeText(this, "Google Drive connected and folders created.", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    driveStatusView?.text = "Google Drive setup failed: ${e.message ?: "Please try again"}"
+                    driveStatusView?.setTextColor(Color.rgb(180, 35, 45))
+                    driveButton?.isEnabled = true
+                    Toast.makeText(this, "Drive setup failed. Check connection and Google account permissions.", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun driveRequest(token: String, method: String, url: String, body: JSONObject? = null): JSONObject {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.connectTimeout = 20000
+        connection.readTimeout = 20000
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        connection.setRequestProperty("Accept", "application/json")
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        val code = connection.responseCode
+        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+        val response = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+        connection.disconnect()
+        if (code !in 200..299) throw IllegalStateException("Google Drive API error ($code): $response")
+        return JSONObject(response)
+    }
+
+    private fun findOrCreateDriveFolder(token: String, name: String, parentId: String?): String {
+        val safeName = name.replace("\\", "\\\\").replace("'", "\\'")
+        val queryParts = mutableListOf(
+            "name='$safeName'",
+            "mimeType='application/vnd.google-apps.folder'",
+            "trashed=false"
+        )
+        if (parentId != null) queryParts.add("'$parentId' in parents")
+        val query = URLEncoder.encode(queryParts.joinToString(" and "), "UTF-8")
+        val listUrl = "https://www.googleapis.com/drive/v3/files?q=$query&spaces=drive&fields=files(id,name)&pageSize=100"
+        val found = driveRequest(token, "GET", listUrl).optJSONArray("files")
+        if (found != null && found.length() > 0) return found.getJSONObject(0).getString("id")
+        val body = JSONObject()
+            .put("name", name)
+            .put("mimeType", "application/vnd.google-apps.folder")
+        if (parentId != null) body.put("parents", org.json.JSONArray().put(parentId))
+        return driveRequest(token, "POST", "https://www.googleapis.com/drive/v3/files?fields=id,name", body).getString("id")
+    }
 
     private fun chooseExportMonth() {
         val months = db.all().map { it.date.take(7) }.distinct().sortedDescending()
@@ -298,6 +421,21 @@ class MainActivity : Activity() {
                 pendingReceiptUris.add(uri)
                 refreshReceiptList()
             } else pendingCameraUri = null
+        }
+        if (requestCode == GOOGLE_SIGN_IN) {
+            if (resultCode == RESULT_OK && data != null) {
+                try {
+                    val account = GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException::class.java)
+                    createDriveFolders(account)
+                } catch (e: Exception) {
+                    driveStatusView?.text = "Google sign-in failed: ${e.message}"
+                    driveButton?.isEnabled = true
+                }
+            } else {
+                driveStatusView?.text = "Google Drive: Sign-in cancelled"
+                driveButton?.isEnabled = true
+            }
+            updateDriveUi()
         }
         if (requestCode == CREATE_XLSX && resultCode == RESULT_OK && data?.data != null) {
             try {
